@@ -6,13 +6,33 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import pwd
 import re
+import shlex
 import shutil
 import subprocess
 import sys
+from datetime import datetime
 from pathlib import Path
 
 MODULES_DIR = Path("/usr/lib/modules")
+MANAGED_MARKER = "# Managed by kswitch sync"
+EAC_ONLY_PARAM_PREFIXES = (
+    "lockdown=",
+    "lsm=",
+    "module.sig_enforce=",
+    "sysctl.kernel.kexec_load_disabled=",
+)
+
+COMMANDS_META: list[tuple[str, str]] = [
+    ("list", "Show bootable kernels with version, install date, and status"),
+    ("next", "Boot matching kernel ONCE (returns to default next reboot)"),
+    ("default", "Set matching kernel as the persistent default"),
+    ("pick", "Interactive picker (asks kernel, then one-time vs default)"),
+    ("sync", "Register installed signed kernels into systemd-boot"),
+    ("efi", "One-shot jump to another UEFI bootloader (BootNext)"),
+    ("help", "Show detailed help explaining commands and pattern matching"),
+]
 
 
 def run(
@@ -21,6 +41,7 @@ def run(
     use_sudo: bool = False,
     capture: bool = True,
     check: bool = False,
+    env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     full_cmd = cmd
     if use_sudo and os.geteuid() != 0:
@@ -30,11 +51,102 @@ def run(
         text=True,
         capture_output=capture,
         check=check,
+        env=env,
     )
 
 
 def get_running_kernel() -> str:
     return os.uname().release
+
+
+def get_user_cache_path() -> Path | None:
+    """Return the invoking user's cache path without creating root-owned files."""
+    sudo_user = os.environ.get("SUDO_USER")
+    if os.geteuid() == 0 and sudo_user and sudo_user != "root":
+        try:
+            home = Path(pwd.getpwnam(sudo_user).pw_dir)
+            return home / ".cache" / "kswitch" / "entries.json"
+        except KeyError:
+            return None
+    xdg = os.environ.get("XDG_CACHE_HOME")
+    base = Path(xdg) if xdg else Path.home() / ".cache"
+    return base / "kswitch" / "entries.json"
+
+
+def save_entries_cache(entries: list[dict], kernel_meta: dict[str, dict[str, str]]) -> None:
+    cache_path = get_user_cache_path()
+    if cache_path is None:
+        return
+    try:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "entries": [
+                {
+                    "id": e.get("id", ""),
+                    "title": entry_label(e),
+                    "linux": e.get("linux", ""),
+                    "version": e.get("version", ""),
+                    "isDefault": bool(e.get("isDefault")),
+                    "isSelected": bool(e.get("isSelected")),
+                }
+                for e in entries
+            ],
+            "kernels": kernel_meta,
+        }
+        cache_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        sudo_user = os.environ.get("SUDO_USER")
+        if os.geteuid() == 0 and sudo_user and sudo_user != "root":
+            pw = pwd.getpwnam(sudo_user)
+            os.chown(cache_path.parent, pw.pw_uid, pw.pw_gid)
+            os.chown(cache_path, pw.pw_uid, pw.pw_gid)
+    except OSError:
+        pass
+
+
+def load_entries_cache() -> dict | None:
+    cache_path = get_user_cache_path()
+    if cache_path is None or not cache_path.is_file():
+        return None
+    try:
+        data = json.loads(cache_path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def get_esp_path() -> Path:
+    if shutil.which("bootctl"):
+        proc = run(["bootctl", "--print-esp-path"], check=False)
+        p = (proc.stdout or "").strip()
+        if proc.returncode == 0 and p:
+            return Path(p)
+    for candidate in (Path("/efi"), Path("/boot"), Path("/boot/efi")):
+        if (candidate / "loader").is_dir():
+            return candidate
+    return Path("/boot/efi")
+
+
+def get_machine_id() -> str | None:
+    mid_path = Path("/etc/machine-id")
+    if mid_path.is_file():
+        mid = mid_path.read_text(encoding="utf-8").strip()
+        if mid:
+            return mid
+    return None
+
+
+def get_secure_boot_state() -> str:
+    if not shutil.which("bootctl"):
+        return "unknown"
+    proc = run(["bootctl", "status"], check=False)
+    for line in (proc.stdout or "").splitlines():
+        if "Secure Boot:" in line:
+            return line.split("Secure Boot:", 1)[1].strip()
+    return "unknown"
+
+
+def is_secure_boot_enabled() -> bool:
+    return get_secure_boot_state().lower().startswith("enabled")
 
 
 def get_sd_entries(*, interactive_sudo: bool = True) -> tuple[list[dict], str | None]:
@@ -59,7 +171,6 @@ def get_sd_entries(*, interactive_sudo: bool = True) -> tuple[list[dict], str | 
 
 
 def is_kernel_entry(entry: dict) -> bool:
-    """Keep real bootable kernel entries; hide systemd-boot auto-* utilities."""
     etype = str(entry.get("type") or "").lower()
     eid = str(entry.get("id") or "").lower()
     if etype == "auto" or eid.startswith("auto-"):
@@ -118,21 +229,74 @@ def get_signature_status(vmlinuz: Path) -> str:
     return "unknown"
 
 
-def get_installed_kernels() -> list[dict[str, str]]:
+def is_image_signed(vmlinuz: Path) -> bool:
+    return get_signature_status(vmlinuz).startswith("signed")
+
+
+def format_install_date(raw: str) -> str:
+    raw = raw.strip()
+    if not raw:
+        return "unknown"
+    for fmt in ("%a %d %b %Y %I:%M:%S %p %z", "%a %d %b %Y %H:%M:%S %z", "%a %b %d %H:%M:%S %Y"):
+        try:
+            dt = datetime.strptime(raw, fmt)
+            return dt.strftime("%Y-%m-%d %H:%M")
+        except ValueError:
+            continue
+    return raw
+
+
+def get_pkgbase_map() -> dict[str, dict[str, str]]:
+    """Map kernel package name (pkgbase) -> {kver, pkgbase, version, install_date, sig}."""
+    result: dict[str, dict[str, str]] = {}
     if not MODULES_DIR.is_dir():
-        return []
-    kernels = []
+        return result
     for d in sorted(MODULES_DIR.iterdir()):
+        if not d.is_dir():
+            continue
         vmlinuz = d / "vmlinuz"
-        if d.is_dir() and vmlinuz.is_file():
-            kernels.append(
-                {
-                    "kver": d.name,
-                    "vmlinuz": str(vmlinuz),
-                    "sig": get_signature_status(vmlinuz),
-                }
-            )
-    return kernels
+        pkgbase_file = d / "pkgbase"
+        if not vmlinuz.is_file():
+            continue
+        pkg = pkgbase_file.read_text(encoding="utf-8").strip() if pkgbase_file.is_file() else d.name
+        result[pkg] = {
+            "pkgbase": pkg,
+            "kver": d.name,
+            "vmlinuz": str(vmlinuz),
+            "version": "",
+            "install_date": "",
+            "sig": get_signature_status(vmlinuz),
+        }
+
+    pkgs = list(result.keys())
+    if pkgs and shutil.which("pacman"):
+        env = dict(os.environ, LC_ALL="C")
+        proc = run(["pacman", "-Qi", *pkgs], check=False, env=env)
+        if proc.returncode == 0:
+            current: dict[str, str] = {}
+            for line in proc.stdout.splitlines() + [""]:
+                if not line.strip():
+                    name = current.get("Name")
+                    if name and name in result:
+                        result[name]["version"] = current.get("Version", "")
+                        result[name]["install_date"] = format_install_date(
+                            current.get("Install Date", "")
+                        )
+                    current = {}
+                    continue
+                if ":" in line and not line[0].isspace():
+                    k, v = line.split(":", 1)
+                    current[k.strip()] = v.strip()
+    return result
+
+
+def extract_pkg_from_linux_path(linux_path: str | None) -> str | None:
+    if not linux_path:
+        return None
+    parts = [p for p in linux_path.strip().split("/") if p]
+    if len(parts) >= 2 and parts[-1].startswith("vmlinuz"):
+        return parts[-2]
+    return None
 
 
 def entry_label(entry: dict) -> str:
@@ -153,19 +317,54 @@ def entry_flags(entry: dict) -> str:
     return f" [{', '.join(tags)}]" if tags else ""
 
 
-def print_kernel_entries(entries: list[dict]) -> None:
+def entry_meta_for(entry: dict, pkg_map: dict[str, dict[str, str]]) -> dict[str, str] | None:
+    pkg = extract_pkg_from_linux_path(entry.get("linux"))
+    if pkg and pkg in pkg_map:
+        return pkg_map[pkg]
+    # Fallback: match by entry ID containing a known pkgbase (longest first)
+    eid = str(entry.get("id", "")).lower()
+    for name in sorted(pkg_map.keys(), key=len, reverse=True):
+        if name.lower() in eid:
+            return pkg_map[name]
+    return None
+
+
+def format_entry_line(idx: int, entry: dict, pkg_map: dict[str, dict[str, str]]) -> str:
+    eid = entry.get("id", "?")
+    meta = entry_meta_for(entry, pkg_map)
+    ver = ""
+    installed = ""
+    if meta:
+        ver = meta.get("kver") or meta.get("version") or ""
+        installed = meta.get("install_date") or ""
+    elif entry.get("version"):
+        ver = str(entry["version"])
+
+    details = []
+    if ver:
+        details.append(ver)
+    if installed:
+        details.append(f"installed {installed}")
+    detail_str = f" — {' | '.join(details)}" if details else ""
+    return f"  {idx}. {entry_label(entry)}{entry_flags(entry)}{detail_str}\n     id: {eid}"
+
+
+def print_kernel_entries(entries: list[dict], pkg_map: dict[str, dict[str, str]]) -> None:
     for idx, e in enumerate(entries, start=1):
-        eid = e.get("id", "?")
-        print(f"  {idx}. {entry_label(e)}{entry_flags(e)}  ({eid})")
+        print(format_entry_line(idx, e, pkg_map))
 
 
 def print_list(*, interactive_sudo: bool = True, show_all: bool = False) -> list[dict]:
     running = get_running_kernel()
+    pkg_map = get_pkgbase_map()
     print(f"Running kernel: {running}")
+    print(f"Secure Boot   : {get_secure_boot_state()}")
     print()
 
     raw_entries, err = get_sd_entries(interactive_sudo=interactive_sudo)
     entries = raw_entries if show_all else get_kernel_entries(raw_entries)
+    if not err:
+        save_entries_cache(get_kernel_entries(raw_entries), pkg_map)
 
     print("Bootable kernels in systemd-boot:")
     if err:
@@ -173,21 +372,17 @@ def print_list(*, interactive_sudo: bool = True, show_all: bool = False) -> list
     elif not entries:
         print("  (none found)")
     else:
-        print_kernel_entries(entries)
+        print_kernel_entries(entries, pkg_map)
     print()
 
-    if not err and len(entries) <= 1:
-        installed = get_installed_kernels()
-        if len(installed) > len(entries):
-            print(
-                "Note: More kernels are installed on disk than are listed in "
-                "systemd-boot (/boot/efi/loader/entries/)."
-            )
-            print("Installed kernels:")
-            for k in installed:
-                mark = " *" if k["kver"] == running else "  "
-                print(f"{mark} {k['kver']:<30} {k['sig']}")
-            print()
+    kernel_entries = get_kernel_entries(raw_entries) if not err else []
+    if show_all or err or len(kernel_entries) < len(pkg_map):
+        print("Installed kernels on disk (live from /usr/lib/modules + pacman):")
+        for pkg, info in sorted(pkg_map.items()):
+            mark = " *" if info["kver"] == running else "  "
+            date_str = f"installed {info['install_date']}" if info["install_date"] else "date unknown"
+            print(f"{mark} {info['kver']:<30} {date_str:<28} {info['sig']}")
+        print()
 
     if show_all:
         efi = get_efi_entries()
@@ -198,7 +393,7 @@ def print_list(*, interactive_sudo: bool = True, show_all: bool = False) -> list
                     print(f"   Boot{item['id']}  {item['label']}")
             print()
 
-    return entries
+    return kernel_entries
 
 
 def filter_match_entries(entries: list[dict], query: str) -> list[dict]:
@@ -253,22 +448,30 @@ def cmd_switch(query: str, *, oneshot: bool, do_reboot: bool) -> None:
     if err:
         sys.exit(f"Could not list systemd-boot entries: {err}")
     entries = get_kernel_entries(raw_entries)
+    save_entries_cache(entries, get_pkgbase_map())
     if not entries:
-        sys.exit("No kernel entries found in systemd-boot (/boot/efi/loader/entries/).")
+        sys.exit(
+            "No kernel entries found in systemd-boot.\n"
+            "Run 'kswitch sync' to register your installed signed kernels."
+        )
 
     matches = filter_match_entries(entries, query)
     if not matches:
-        print(f"No kernel entry matches '{query}'.", file=sys.stderr)
+        print(f"No kernel entry matches pattern '{query}'.", file=sys.stderr)
         print("Available kernel entries:", file=sys.stderr)
         for e in entries:
             print(f"  - {entry_label(e)}{entry_flags(e)}  ({e.get('id', '?')})", file=sys.stderr)
+        print(
+            "\nTip: run 'kswitch sync' if a newly installed kernel is missing from systemd-boot.",
+            file=sys.stderr,
+        )
         sys.exit(1)
 
     if len(matches) > 1:
-        print(f"Multiple kernel entries match '{query}':", file=sys.stderr)
+        print(f"Multiple kernel entries match pattern '{query}':", file=sys.stderr)
         for e in matches:
             print(f"  - {entry_label(e)}  ({e.get('id', '?')})", file=sys.stderr)
-        sys.exit("Please be more specific.")
+        sys.exit("Please be more specific (or use Tab completion).")
 
     set_sd_entry(matches[0], oneshot=oneshot, do_reboot=do_reboot)
 
@@ -281,20 +484,23 @@ def cmd_pick(*, mode_arg: str | None, do_reboot: bool) -> None:
     if err:
         sys.exit(f"Could not list systemd-boot entries: {err}")
     entries = get_kernel_entries(raw_entries)
+    pkg_map = get_pkgbase_map()
+    save_entries_cache(entries, pkg_map)
 
     if not entries:
-        print("No kernel entries found in systemd-boot (/boot/efi/loader/entries/).")
+        print("No kernel entries found in systemd-boot.")
+        print("Run 'kswitch sync' to register your installed signed kernels.")
         return
 
     print("Bootable kernels in systemd-boot:")
-    print_kernel_entries(entries)
+    print_kernel_entries(entries, pkg_map)
     print()
 
     if len(entries) == 1:
         print(
             "Only 1 kernel entry is currently registered in systemd-boot.\n"
-            "Other kernels installed on disk need .conf files in "
-            "/boot/efi/loader/entries/ before they can be switched here."
+            "Run 'kswitch sync' (or 'kswitch sync --dry-run' first) to add your "
+            "other installed signed kernels."
         )
         return
 
@@ -337,6 +543,206 @@ def cmd_pick(*, mode_arg: str | None, do_reboot: bool) -> None:
     set_sd_entry(chosen, oneshot=oneshot, do_reboot=do_reboot)
 
 
+def parse_loader_entry(path: Path) -> dict[str, str]:
+    data: dict[str, str] = {}
+    text = path.read_text(encoding="utf-8")
+    data["_raw"] = text
+    for line in text.splitlines():
+        s = line.strip()
+        if not s or s.startswith("#"):
+            continue
+        parts = s.split(None, 1)
+        if len(parts) == 2:
+            key, val = parts[0].lower(), parts[1].strip()
+            if key == "options" and key in data:
+                data[key] = data[key] + " " + val
+            else:
+                data[key] = val
+    return data
+
+
+def strip_eac_options(options: str) -> str:
+    kept = []
+    for tok in shlex.split(options):
+        if any(tok.startswith(prefix) for prefix in EAC_ONLY_PARAM_PREFIXES):
+            continue
+        kept.append(tok)
+    return " ".join(kept)
+
+
+def make_entry_title(pkg: str, base_title: str) -> str:
+    if pkg == "linux-cachyos":
+        return "CachyOS"
+    if pkg.startswith("linux-cachyos-"):
+        variant = pkg.removeprefix("linux-cachyos-")
+        return f"CachyOS ({variant})"
+    if pkg == "linux":
+        return "Arch Linux"
+    if pkg == "linux-lts":
+        return "Arch Linux (LTS)"
+    if pkg.startswith("linux-"):
+        variant = pkg.removeprefix("linux-")
+        return f"{base_title} ({variant})" if base_title else pkg
+    return pkg
+
+
+def cmd_sync(*, dry_run: bool, include_unsigned: bool) -> None:
+    if os.geteuid() != 0 and not dry_run:
+        # Re-exec under sudo so directory traversal and file writes run atomically.
+        args = ["sudo", sys.executable, str(Path(__file__).resolve()), "sync"]
+        if include_unsigned:
+            args.append("--include-unsigned")
+        os.execvp("sudo", args)
+    if os.geteuid() != 0 and dry_run:
+        # Dry run still needs root to read 0700 ESP directories.
+        args = ["sudo", sys.executable, str(Path(__file__).resolve()), "sync", "--dry-run"]
+        if include_unsigned:
+            args.append("--include-unsigned")
+        os.execvp("sudo", args)
+
+    esp = get_esp_path()
+    mid = get_machine_id()
+    if not mid:
+        sys.exit("Could not read /etc/machine-id.")
+
+    entries_dir = esp / "loader" / "entries"
+    kernel_root = esp / mid
+    if not entries_dir.is_dir():
+        sys.exit(f"systemd-boot entries directory not found: {entries_dir}")
+    if not kernel_root.is_dir():
+        sys.exit(f"Kernel directory not found on ESP: {kernel_root}")
+
+    sb_on = is_secure_boot_enabled()
+    print(f"ESP            : {esp}")
+    print(f"Kernel root    : {kernel_root}")
+    print(f"Entries dir    : {entries_dir}")
+    print(f"Secure Boot    : {'enabled' if sb_on else 'disabled'}")
+    if dry_run:
+        print("Mode           : DRY RUN (no files will be modified)")
+    print()
+
+    # Inspect existing entries; never overwrite unmanaged user/distro entries.
+    unmanaged_pkgs: set[str] = set()
+    managed_files: dict[str, Path] = {}
+    template_entry: dict[str, str] | None = None
+    template_name = ""
+
+    raw_sd, _ = get_sd_entries(interactive_sudo=False)
+    default_id = next((str(e.get("id")) for e in raw_sd if e.get("isDefault")), None)
+
+    conf_files = sorted(entries_dir.glob("*.conf"))
+    for cf in conf_files:
+        parsed = parse_loader_entry(cf)
+        is_managed = MANAGED_MARKER in parsed.get("_raw", "")
+        pkg = extract_pkg_from_linux_path(parsed.get("linux"))
+        if is_managed:
+            if pkg:
+                managed_files[pkg] = cf
+            else:
+                managed_files[cf.stem] = cf
+        else:
+            if pkg:
+                unmanaged_pkgs.add(pkg)
+            if template_entry is None and parsed.get("options"):
+                template_entry = parsed
+                template_name = cf.name
+            if default_id and cf.name == default_id and parsed.get("options"):
+                template_entry = parsed
+                template_name = cf.name
+
+    if template_entry is None:
+        sys.exit(
+            f"No existing unmanaged entry with kernel 'options' found in {entries_dir} "
+            "to use as a template."
+        )
+
+    base_options = strip_eac_options(template_entry["options"])
+    base_title = template_entry.get("title", "Linux").split("(", 1)[0].strip() or "Linux"
+    print(f"Template entry : {template_name}")
+    print(f"Clean options  : {base_options}")
+    print()
+
+    pkg_map = get_pkgbase_map()
+    seen_managed: set[Path] = set()
+    created_or_updated = 0
+    skipped = 0
+
+    for pkg_dir in sorted(kernel_root.iterdir()):
+        if not pkg_dir.is_dir():
+            continue
+        vmlinuz = pkg_dir / "vmlinuz"
+        initramfs = pkg_dir / "initramfs"
+        if not (vmlinuz.is_file() and initramfs.is_file()):
+            continue
+
+        pkg = pkg_dir.name
+        if pkg in unmanaged_pkgs:
+            print(f"  [keep]   {pkg:<28} already has unmanaged entry")
+            skipped += 1
+            continue
+
+        signed = is_image_signed(vmlinuz)
+        if sb_on and not signed and not include_unsigned:
+            print(f"  [skip]   {pkg:<28} UNSIGNED (Secure Boot is enabled)")
+            skipped += 1
+            continue
+
+        out_path = entries_dir / f"kswitch-{pkg}.conf"
+        seen_managed.add(out_path)
+        title = make_entry_title(pkg, base_title)
+        meta = pkg_map.get(pkg)
+        sig_note = "signed" if signed else "UNSIGNED"
+        ver_note = f" ({meta['kver']})" if meta and meta.get("kver") else ""
+        content = (
+            f"{MANAGED_MARKER}\n"
+            f"title   {title}\n"
+            f"linux   /{mid}/{pkg}/vmlinuz\n"
+            f"initrd  /{mid}/{pkg}/initramfs\n"
+            f"options {base_options}\n"
+        )
+
+        if out_path.is_file() and out_path.read_text(encoding="utf-8") == content:
+            print(f"  [ok]     {pkg:<28} {out_path.name}{ver_note} [{sig_note}]")
+            continue
+
+        action = "update" if out_path.is_file() else "create"
+        print(f"  [{action}] {pkg:<28} -> {out_path.name}{ver_note} [{sig_note}]")
+        created_or_updated += 1
+        if not dry_run:
+            out_path.write_text(content, encoding="utf-8")
+            try:
+                os.chmod(out_path, 0o644)
+            except OSError:
+                pass
+
+    removed = 0
+    for _, old_path in managed_files.items():
+        if old_path not in seen_managed and old_path.is_file():
+            print(f"  [remove] {old_path.name} (kernel no longer on ESP)")
+            removed += 1
+            if not dry_run:
+                old_path.unlink()
+
+    # Refresh cache for shell tab-completion.
+    if not dry_run:
+        refreshed, _ = get_sd_entries(interactive_sudo=False)
+        save_entries_cache(get_kernel_entries(refreshed), pkg_map)
+
+    print()
+    if dry_run:
+        print(
+            f"Dry run complete: {created_or_updated} to create/update, "
+            f"{removed} to remove, {skipped} skipped."
+        )
+        print("Run 'kswitch sync' (without --dry-run) to apply.")
+    else:
+        print(
+            f"Sync complete: {created_or_updated} created/updated, "
+            f"{removed} removed, {skipped} skipped."
+        )
+        print("Run 'kswitch' or 'kswitch list' to see your kernels.")
+
+
 def cmd_efi(query: str, *, do_reboot: bool) -> None:
     entries = get_efi_entries()
     if not entries:
@@ -374,66 +780,157 @@ def cmd_efi(query: str, *, do_reboot: bool) -> None:
     maybe_reboot(do_reboot)
 
 
+def cmd_complete(kind: str) -> None:
+    """Output tab-separated completions ('value\\tdescription') for shells."""
+    if kind == "commands":
+        for name, desc in COMMANDS_META:
+            print(f"{name}\t{desc}")
+        return
+
+    if kind == "efi":
+        for e in get_efi_entries():
+            if e["active"]:
+                print(f"{e['id']}\t{e['label']}")
+        return
+
+    if kind == "kernels":
+        pkg_map = get_pkgbase_map()
+        entries: list[dict] = []
+        raw_sd, err = get_sd_entries(interactive_sudo=False)
+        if not err and raw_sd:
+            entries = get_kernel_entries(raw_sd)
+            save_entries_cache(entries, pkg_map)
+        else:
+            cached = load_entries_cache()
+            if cached and isinstance(cached.get("entries"), list):
+                entries = cached["entries"]
+
+        if entries:
+            for e in entries:
+                eid = str(e.get("id", ""))
+                if not eid:
+                    continue
+                meta = entry_meta_for(e, pkg_map)
+                parts = [entry_label(e)]
+                if meta:
+                    if meta.get("kver"):
+                        parts.append(meta["kver"])
+                    if meta.get("install_date"):
+                        parts.append(f"installed {meta['install_date']}")
+                elif e.get("version"):
+                    parts.append(str(e["version"]))
+                flags = []
+                if e.get("isSelected"):
+                    flags.append("running")
+                if e.get("isDefault"):
+                    flags.append("default")
+                if flags:
+                    parts.append(f"[{', '.join(flags)}]")
+                print(f"{eid}\t{' • '.join(parts)}")
+            return
+
+        # Fallback when ESP isn't cached yet: show live installed packages
+        for pkg, info in sorted(pkg_map.items()):
+            parts = [info["kver"]]
+            if info.get("install_date"):
+                parts.append(f"installed {info['install_date']}")
+            parts.append(info["sig"])
+            print(f"{pkg}\t{' • '.join(parts)}")
+
+
+def print_help(topic: str | None = None) -> None:
+    if topic == "sync":
+        print(
+            """kswitch sync [--dry-run] [--include-unsigned]
+
+Scans your ESP (<ESP>/<machine-id>/<kernel>/) for installed kernels that have
+both 'vmlinuz' and 'initramfs', checks Secure Boot signatures via sbverify,
+and creates/updates managed systemd-boot entries in <ESP>/loader/entries/.
+
+Safety:
+  - Leaves unmanaged entries (such as cachyos-eac.conf) completely untouched.
+  - Marks generated files with '# Managed by kswitch sync' and names them
+    'kswitch-<pkg>.conf', so removing a kernel later cleans up only its entry.
+  - Strips EAC-only lockdown flags (lockdown=, lsm=, module.sig_enforce=,
+    sysctl.kernel.kexec_load_disabled=) from non-EAC entries.
+  - Skips unsigned kernels when Secure Boot is enabled (unless --include-unsigned).
+  - Never touches limine.conf or GRUB.
+
+Run 'kswitch sync --dry-run' first to preview changes."""
+        )
+        return
+
+    print(
+        """kswitch — switch bootable kernels in systemd-boot
+
+Usage:
+  kswitch                            Interactive picker (asks kernel + one-time vs default)
+  kswitch list [--all] [--no-sudo]   Show bootable kernels with version & install date
+  kswitch next [<pattern>] [-r]      Boot matching kernel ONCE (returns to default after)
+  kswitch default [<pattern>] [-r]   Set matching kernel as the persistent default
+  kswitch sync [--dry-run]           Register installed signed kernels into systemd-boot
+  kswitch efi <name|id> [-r]         One-shot jump to another UEFI bootloader (BootNext)
+  kswitch help [sync]                Show this help
+
+Shorthand:
+  kswitch <pattern>                  Same as: kswitch default <pattern>
+  kswitch -n <pattern>               Same as: kswitch next <pattern>
+
+What is <pattern>?
+  It is NOT a hardcoded subcommand (for example, 'bore' is not a built-in option).
+  It is a case-insensitive substring matched against your live systemd-boot entries
+  (entry ID, title, kernel path, or version).
+  Examples:
+    kswitch next bore -r             Boot the bore-lto entry once and reboot
+    kswitch default cachyos          Make the matching CachyOS entry persistent
+    kswitch eac                      Switch default back to your EAC entry
+  If a pattern matches multiple entries, kswitch refuses to guess and lists them.
+
+Flags:
+  -n, --next, --oneshot              Set for next boot only (bootctl set-oneshot)
+  -d, --default                      Set persistent default (bootctl set-default)
+  -r, --reboot                       Reboot immediately after switching
+  -a, --all                          With 'list': also show auto-* items & UEFI loaders
+      --dry-run                      With 'sync': preview changes without writing
+      --include-unsigned             With 'sync': include unsigned kernels under Secure Boot
+      --no-sudo                      With 'list': don't prompt for sudo
+
+Notes:
+  - kswitch always reads live entries via sudo bootctl list (never hardcoded).
+  - Package versions and install dates come live from /usr/lib/modules/*/pkgbase + pacman -Qi.
+  - Shell tab completion (fish/bash/zsh) lists commands, kernels, versions & install dates."""
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(
-        prog="kswitch",
-        description=(
-            "Switch bootable kernels in systemd-boot — either for the next boot "
-            "only (one-time) or as the persistent default."
-        ),
-    )
-    p.add_argument(
-        "target",
-        nargs="?",
-        help=(
-            "Kernel name substring (e.g. 'eac', 'bore', 'cachyos'), or command "
-            "('list', 'pick', 'efi'). Omit for interactive picker."
-        ),
-    )
-    p.add_argument(
-        "arg",
-        nargs="?",
-        help="Target name or hex ID for 'efi' (e.g. 'kswitch efi limine').",
-    )
+    p = argparse.ArgumentParser(prog="kswitch", add_help=False)
+    p.add_argument("target", nargs="?")
+    p.add_argument("arg", nargs="?")
     mode = p.add_mutually_exclusive_group()
-    mode.add_argument(
-        "-n",
-        "--next",
-        "--oneshot",
-        dest="oneshot",
-        action="store_true",
-        help="Boot selected kernel once (next boot only; returns to default after).",
-    )
-    mode.add_argument(
-        "-d",
-        "--default",
-        dest="default",
-        action="store_true",
-        help="Set selected kernel as persistent default.",
-    )
-    p.add_argument(
-        "-r",
-        "--reboot",
-        action="store_true",
-        help="Reboot immediately after switching.",
-    )
-    p.add_argument(
-        "-a",
-        "--all",
-        action="store_true",
-        help="For 'list': also show auto-* systemd-boot items and UEFI boot loaders.",
-    )
-    p.add_argument(
-        "--no-sudo",
-        action="store_true",
-        help="For 'list': do not prompt for sudo.",
-    )
+    mode.add_argument("-n", "--next", "--oneshot", dest="oneshot", action="store_true")
+    mode.add_argument("-d", "--default", dest="default", action="store_true")
+    p.add_argument("-r", "--reboot", action="store_true")
+    p.add_argument("-a", "--all", action="store_true")
+    p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--include-unsigned", action="store_true")
+    p.add_argument("--no-sudo", action="store_true")
+    p.add_argument("-h", "--help", action="store_true")
     return p
 
 
 def main() -> None:
     parser = build_parser()
     args = parser.parse_args()
+
+    if args.help or args.target == "help":
+        print_help(args.arg)
+        return
+
+    if args.target == "__complete":
+        if not args.arg:
+            return
+        cmd_complete(args.arg)
+        return
 
     mode_arg = "oneshot" if args.oneshot else ("default" if args.default else None)
     target = args.target
@@ -442,9 +939,21 @@ def main() -> None:
         cmd_pick(mode_arg=mode_arg, do_reboot=args.reboot)
     elif target in ("list", "ls", "status"):
         print_list(interactive_sudo=not args.no_sudo, show_all=args.all)
+    elif target == "sync":
+        cmd_sync(dry_run=args.dry_run, include_unsigned=args.include_unsigned)
+    elif target == "next":
+        if args.arg:
+            cmd_switch(args.arg, oneshot=True, do_reboot=args.reboot)
+        else:
+            cmd_pick(mode_arg="oneshot", do_reboot=args.reboot)
+    elif target == "default":
+        if args.arg:
+            cmd_switch(args.arg, oneshot=False, do_reboot=args.reboot)
+        else:
+            cmd_pick(mode_arg="default", do_reboot=args.reboot)
     elif target in ("efi", "loader"):
         if not args.arg:
-            parser.error("'efi' requires a bootloader name or hex ID (e.g. 'kswitch efi limine').")
+            sys.exit("Error: 'efi' requires a bootloader name or hex ID (e.g. 'kswitch efi limine').")
         cmd_efi(args.arg, do_reboot=args.reboot)
     else:
         cmd_switch(target, oneshot=args.oneshot, do_reboot=args.reboot)

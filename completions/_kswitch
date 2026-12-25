@@ -1,0 +1,53 @@
+#compdef kswitch
+
+_kswitch() {
+  local -a items
+  local line val desc
+
+  case "${words[2]}" in
+    next|default)
+      items=()
+      while IFS=$'\t' read -r val desc; do
+        [[ -n "$val" ]] && items+=("${val}:${desc}")
+      done < <(kswitch __complete kernels 2>/dev/null)
+      _describe 'kernel' items
+      return
+      ;;
+    efi|loader)
+      items=()
+      while IFS=$'\t' read -r val desc; do
+        [[ -n "$val" ]] && items+=("${val}:${desc}")
+      done < <(kswitch __complete efi 2>/dev/null)
+      _describe 'UEFI loader' items
+      return
+      ;;
+    help)
+      _values 'topic' 'sync'
+      return
+      ;;
+  esac
+
+  if [[ "${words[CURRENT]}" == -* ]]; then
+    _arguments \
+      '(-n --next --oneshot -d --default)'{-n,--next,--oneshot}'[Boot selected kernel once]' \
+      '(-n --next --oneshot -d --default)'{-d,--default}'[Set persistent default]' \
+      '(-r --reboot)'{-r,--reboot}'[Reboot immediately after switching]' \
+      '(-a --all)'{-a,--all}'[With list: show auto-* items and UEFI loaders]' \
+      '--dry-run[With sync: preview changes]' \
+      '--include-unsigned[With sync: include unsigned kernels]' \
+      '--no-sudo[With list: do not prompt for sudo]' \
+      '(-h --help)'{-h,--help}'[Show detailed help]'
+    return
+  fi
+
+  items=()
+  while IFS=$'\t' read -r val desc; do
+    [[ -n "$val" ]] && items+=("${val}:${desc}")
+  done < <(kswitch __complete commands 2>/dev/null)
+  while IFS=$'\t' read -r val desc; do
+    [[ -n "$val" ]] && items+=("${val}:${desc}")
+  done < <(kswitch __complete kernels 2>/dev/null)
+  _describe 'command or kernel' items
+}
+
+_kswitch "$@"

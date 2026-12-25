@@ -16,3 +16,13 @@ if [[ -e "${DEST}" || -L "${DEST}" ]]; then
 else
   echo "${DEST} is not installed."
 fi
+
+for comp in \
+  "${HOME}/.config/fish/completions/kswitch.fish" \
+  "${XDG_DATA_HOME:-${HOME}/.local/share}/bash-completion/completions/kswitch" \
+  "${XDG_DATA_HOME:-${HOME}/.local/share}/zsh/site-functions/_kswitch"; do
+  if [[ -e "${comp}" || -L "${comp}" ]]; then
+    rm -f "${comp}"
+    echo "Removed ${comp}"
+  fi
+done
