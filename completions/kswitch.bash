@@ -1,5 +1,3 @@
-# Bash completion for kswitch
-
 _kswitch_completions() {
   local cur prev
   cur="${COMP_WORDS[COMP_CWORD]}"

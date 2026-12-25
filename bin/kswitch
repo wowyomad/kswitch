@@ -60,7 +60,6 @@ def get_running_kernel() -> str:
 
 
 def get_user_cache_path() -> Path | None:
-    """Return the invoking user's cache path without creating root-owned files."""
     sudo_user = os.environ.get("SUDO_USER")
     if os.geteuid() == 0 and sudo_user and sudo_user != "root":
         try:
@@ -247,7 +246,6 @@ def format_install_date(raw: str) -> str:
 
 
 def get_pkgbase_map() -> dict[str, dict[str, str]]:
-    """Map kernel package name (pkgbase) -> {kver, pkgbase, version, install_date, sig}."""
     result: dict[str, dict[str, str]] = {}
     if not MODULES_DIR.is_dir():
         return result
@@ -321,7 +319,6 @@ def entry_meta_for(entry: dict, pkg_map: dict[str, dict[str, str]]) -> dict[str,
     pkg = extract_pkg_from_linux_path(entry.get("linux"))
     if pkg and pkg in pkg_map:
         return pkg_map[pkg]
-    # Fallback: match by entry ID containing a known pkgbase (longest first)
     eid = str(entry.get("id", "")).lower()
     for name in sorted(pkg_map.keys(), key=len, reverse=True):
         if name.lower() in eid:
@@ -587,15 +584,10 @@ def make_entry_title(pkg: str, base_title: str) -> str:
 
 
 def cmd_sync(*, dry_run: bool, include_unsigned: bool) -> None:
-    if os.geteuid() != 0 and not dry_run:
-        # Re-exec under sudo so directory traversal and file writes run atomically.
+    if os.geteuid() != 0:
         args = ["sudo", sys.executable, str(Path(__file__).resolve()), "sync"]
-        if include_unsigned:
-            args.append("--include-unsigned")
-        os.execvp("sudo", args)
-    if os.geteuid() != 0 and dry_run:
-        # Dry run still needs root to read 0700 ESP directories.
-        args = ["sudo", sys.executable, str(Path(__file__).resolve()), "sync", "--dry-run"]
+        if dry_run:
+            args.append("--dry-run")
         if include_unsigned:
             args.append("--include-unsigned")
         os.execvp("sudo", args)
@@ -621,7 +613,6 @@ def cmd_sync(*, dry_run: bool, include_unsigned: bool) -> None:
         print("Mode           : DRY RUN (no files will be modified)")
     print()
 
-    # Inspect existing entries; never overwrite unmanaged user/distro entries.
     unmanaged_pkgs: set[str] = set()
     managed_files: dict[str, Path] = {}
     template_entry: dict[str, str] | None = None
@@ -723,7 +714,6 @@ def cmd_sync(*, dry_run: bool, include_unsigned: bool) -> None:
             if not dry_run:
                 old_path.unlink()
 
-    # Refresh cache for shell tab-completion.
     if not dry_run:
         refreshed, _ = get_sd_entries(interactive_sudo=False)
         save_entries_cache(get_kernel_entries(refreshed), pkg_map)
@@ -781,7 +771,6 @@ def cmd_efi(query: str, *, do_reboot: bool) -> None:
 
 
 def cmd_complete(kind: str) -> None:
-    """Output tab-separated completions ('value\\tdescription') for shells."""
     if kind == "commands":
         for name, desc in COMMANDS_META:
             print(f"{name}\t{desc}")
@@ -829,7 +818,6 @@ def cmd_complete(kind: str) -> None:
                 print(f"{eid}\t{' • '.join(parts)}")
             return
 
-        # Fallback when ESP isn't cached yet: show live installed packages
         for pkg, info in sorted(pkg_map.items()):
             parts = [info["kver"]]
             if info.get("install_date"):
