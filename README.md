@@ -1,20 +1,21 @@
 # kswitch
 
-A small, zero-dependency CLI for switching between installed kernels under `systemd-boot` and jumping once into other UEFI bootloaders via `BootNext` (e.g. switching between `linux-cachyos-eac` for Easy Anti-Cheat and `linux-cachyos-bore-lto` / `linux-cachyos`, or booting Limine/Windows for one reboot).
+A small, zero-dependency CLI for switching between bootable kernels in `systemd-boot` — either **once** (next boot only, then back to your default) or **persistently** (changes your default kernel).
+
+It also includes an optional `kswitch efi <name|id>` command for one-shot UEFI `BootNext` jumps (e.g. Limine or Windows) without modifying your `BootOrder`.
 
 ## Why it's safe
 
 - Only wraps `bootctl set-default` / `bootctl set-oneshot` and `efibootmgr --bootnext`.
-- Never edits `/boot/efi/loader/entries/*.conf` directly.
-- Never touches `limine.conf` (important if `ENABLE_ENROLL_LIMINE_CONFIG=yes` is enabled).
-- Shows each installed kernel's Secure Boot signature status via `sbverify` so unsigned kernels stand out immediately.
+- Never edits `/boot/efi/loader/entries/*.conf` or `limine.conf`.
+- Hides `systemd-boot` `auto-*` entries (like firmware setup) from the kernel picker.
 
 ## Requirements
 
 - Python 3
 - `systemd` (`bootctl`)
 - Optional: `efibootmgr` (for `kswitch efi ...`)
-- Optional: `sbverify` (from `sbsigntools`, for Secure Boot signature checks)
+- Optional: `sbverify` (from `sbsigntools`, for Secure Boot signature checks when listing installed kernels)
 
 ## Install
 
@@ -31,24 +32,17 @@ Uninstall with `./uninstall.sh`.
 ## Usage
 
 ```bash
-kswitch                  # Interactive picker for systemd-boot entries
-kswitch list             # Show running kernel, systemd-boot entries, signatures, UEFI loaders
-kswitch list --no-sudo   # Skip sudo prompt (shows kernel signatures and UEFI loaders only)
+kswitch                  # Interactive picker: choose kernel, then one-time or persistent default
+kswitch list             # Show bootable kernels in systemd-boot
+kswitch list --all       # Also show auto-* entries and UEFI boot loaders
 
 kswitch bore             # Set persistent default by substring match (bootctl set-default)
-kswitch --next bore -r   # Boot once into matching entry and reboot (bootctl set-oneshot)
-kswitch eac              # Switch back to your EAC kernel entry
+kswitch --next bore      # Boot once into matching kernel (bootctl set-oneshot)
+kswitch --next bore -r   # Boot once and reboot immediately
+kswitch eac              # Switch default back to your EAC kernel
 
-kswitch efi limine -r    # One-shot reboot into Limine (keeps UEFI BootOrder unchanged)
-kswitch efi windows -r   # One-shot reboot into Windows Boot Manager
-kswitch efi 0000         # One-shot reboot by 4-digit UEFI boot entry ID
+kswitch efi limine -r    # Optional: one-shot reboot into another UEFI loader
 ```
-
-## Notes
-
-- Because `/boot/efi` is typically mounted `0700` (root-only), `kswitch` automatically invokes `sudo` for `bootctl list`, `bootctl set-*`, and `efibootmgr --bootnext`.
-- If a substring matches multiple entries, `kswitch` refuses to guess and prints the matching candidates.
-- `kswitch efi` sets UEFI `BootNext` only, leaving your permanent `BootOrder` untouched.
 
 ## License
 

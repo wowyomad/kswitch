@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""kswitch - Safe kernel/bootloader switcher for systemd-boot & UEFI BootNext."""
+"""kswitch - Simple kernel switcher for systemd-boot."""
 
 from __future__ import annotations
 
@@ -37,24 +37,6 @@ def get_running_kernel() -> str:
     return os.uname().release
 
 
-def get_boot_status_fields() -> tuple[str, str, str]:
-    if not shutil.which("bootctl"):
-        return "unknown (bootctl missing)", "unknown", "unknown"
-    proc = run(["bootctl", "status"], check=False)
-    secure_boot = "unknown"
-    product = "unknown"
-    current_entry = "unknown"
-    for line in (proc.stdout or "").splitlines():
-        s = line.strip()
-        if s.startswith("Secure Boot:"):
-            secure_boot = s.split("Secure Boot:", 1)[1].strip()
-        elif s.startswith("Product:"):
-            product = s.split("Product:", 1)[1].strip()
-        elif s.startswith("Current Entry:"):
-            current_entry = s.split("Current Entry:", 1)[1].strip()
-    return product, current_entry, secure_boot
-
-
 def get_sd_entries(*, interactive_sudo: bool = True) -> tuple[list[dict], str | None]:
     if not shutil.which("bootctl"):
         return [], "bootctl not found"
@@ -74,6 +56,19 @@ def get_sd_entries(*, interactive_sudo: bool = True) -> tuple[list[dict], str | 
     if not isinstance(data, list):
         return [], "Unexpected bootctl JSON format (expected list)."
     return data, None
+
+
+def is_kernel_entry(entry: dict) -> bool:
+    """Keep real bootable kernel entries; hide systemd-boot auto-* utilities."""
+    etype = str(entry.get("type") or "").lower()
+    eid = str(entry.get("id") or "").lower()
+    if etype == "auto" or eid.startswith("auto-"):
+        return False
+    return True
+
+
+def get_kernel_entries(all_entries: list[dict]) -> list[dict]:
+    return [e for e in all_entries if is_kernel_entry(e)]
 
 
 def get_efi_entries() -> list[dict[str, str | bool]]:
@@ -155,48 +150,53 @@ def entry_flags(entry: dict) -> str:
         tags.append("running")
     if entry.get("isDefault"):
         tags.append("default")
-    if entry.get("type"):
-        tags.append(str(entry["type"]))
     return f" [{', '.join(tags)}]" if tags else ""
 
 
-def print_status_and_lists(*, interactive_sudo: bool = True) -> list[dict]:
-    running = get_running_kernel()
-    loader, current_entry, sb = get_boot_status_fields()
+def print_kernel_entries(entries: list[dict]) -> None:
+    for idx, e in enumerate(entries, start=1):
+        eid = e.get("id", "?")
+        print(f"  {idx}. {entry_label(e)}{entry_flags(e)}  ({eid})")
 
-    print(f"Running kernel : {running}")
-    print(f"Bootloader     : {loader}")
-    print(f"Current entry  : {current_entry}")
-    print(f"Secure Boot    : {sb}")
+
+def print_list(*, interactive_sudo: bool = True, show_all: bool = False) -> list[dict]:
+    running = get_running_kernel()
+    print(f"Running kernel: {running}")
     print()
 
-    entries, err = get_sd_entries(interactive_sudo=interactive_sudo)
-    print("systemd-boot entries:")
+    raw_entries, err = get_sd_entries(interactive_sudo=interactive_sudo)
+    entries = raw_entries if show_all else get_kernel_entries(raw_entries)
+
+    print("Bootable kernels in systemd-boot:")
     if err:
         print(f"  (unavailable: {err})")
     elif not entries:
         print("  (none found)")
     else:
-        for idx, e in enumerate(entries, start=1):
-            eid = e.get("id", "?")
-            ver = e.get("version") or ""
-            ver_part = f" ({ver})" if ver else ""
-            print(f"  {idx}. {eid} — {entry_label(e)}{ver_part}{entry_flags(e)}")
+        print_kernel_entries(entries)
     print()
 
-    print("Installed kernels (/usr/lib/modules):")
-    for k in get_installed_kernels():
-        mark = " *" if k["kver"] == running else "  "
-        print(f"{mark} {k['kver']:<30} {k['sig']}")
-    print()
+    if not err and len(entries) <= 1:
+        installed = get_installed_kernels()
+        if len(installed) > len(entries):
+            print(
+                "Note: More kernels are installed on disk than are listed in "
+                "systemd-boot (/boot/efi/loader/entries/)."
+            )
+            print("Installed kernels:")
+            for k in installed:
+                mark = " *" if k["kver"] == running else "  "
+                print(f"{mark} {k['kver']:<30} {k['sig']}")
+            print()
 
-    efi = get_efi_entries()
-    if efi:
-        print("UEFI boot loaders (for one-shot: kswitch efi <name|id>):")
-        for item in efi:
-            if item["active"]:
-                print(f"   Boot{item['id']}  {item['label']}")
-        print()
+    if show_all:
+        efi = get_efi_entries()
+        if efi:
+            print("UEFI boot loaders (for one-shot: kswitch efi <name|id>):")
+            for item in efi:
+                if item["active"]:
+                    print(f"   Boot{item['id']}  {item['label']}")
+            print()
 
     return entries
 
@@ -238,60 +238,68 @@ def set_sd_entry(entry: dict, *, oneshot: bool, do_reboot: bool) -> None:
     if not eid:
         sys.exit("Selected entry has no 'id' field.")
     action = "set-oneshot" if oneshot else "set-default"
-    mode = "one-shot (next boot only)" if oneshot else "default (persistent)"
-    print(f"Setting {mode}: {eid} — {entry_label(entry)}")
+    mode = "next boot only (one-time)" if oneshot else "persistent default"
+    print(f"Setting {mode}: {entry_label(entry)} ({eid})")
     proc = run(["bootctl", action, str(eid)], use_sudo=True, capture=False, check=False)
     if proc.returncode != 0:
         sys.exit(proc.returncode)
     if not do_reboot:
-        print("Done. Reboot to boot the selected entry.")
+        print("Done. Reboot to use it.")
     maybe_reboot(do_reboot)
 
 
 def cmd_switch(query: str, *, oneshot: bool, do_reboot: bool) -> None:
-    entries, err = get_sd_entries(interactive_sudo=True)
+    raw_entries, err = get_sd_entries(interactive_sudo=True)
     if err:
         sys.exit(f"Could not list systemd-boot entries: {err}")
+    entries = get_kernel_entries(raw_entries)
     if not entries:
-        sys.exit(
-            "No systemd-boot entries found.\n"
-            "You can boot into another UEFI loader once with: kswitch efi <name|id>"
-        )
+        sys.exit("No kernel entries found in systemd-boot (/boot/efi/loader/entries/).")
 
     matches = filter_match_entries(entries, query)
     if not matches:
-        print(f"No systemd-boot entry matches '{query}'.", file=sys.stderr)
-        print("Available entries:", file=sys.stderr)
+        print(f"No kernel entry matches '{query}'.", file=sys.stderr)
+        print("Available kernel entries:", file=sys.stderr)
         for e in entries:
-            print(f"  - {e.get('id', '?')} — {entry_label(e)}{entry_flags(e)}", file=sys.stderr)
-        print(
-            "\nTip: if your other kernels live under another UEFI bootloader, "
-            "you can boot it once with:\n  kswitch efi <name|id>",
-            file=sys.stderr,
-        )
+            print(f"  - {entry_label(e)}{entry_flags(e)}  ({e.get('id', '?')})", file=sys.stderr)
         sys.exit(1)
 
     if len(matches) > 1:
-        print(f"Multiple entries match '{query}':", file=sys.stderr)
+        print(f"Multiple kernel entries match '{query}':", file=sys.stderr)
         for e in matches:
-            print(f"  - {e.get('id', '?')} — {entry_label(e)}", file=sys.stderr)
+            print(f"  - {entry_label(e)}  ({e.get('id', '?')})", file=sys.stderr)
         sys.exit("Please be more specific.")
 
     set_sd_entry(matches[0], oneshot=oneshot, do_reboot=do_reboot)
 
 
-def cmd_pick(*, oneshot: bool, do_reboot: bool) -> None:
-    entries = print_status_and_lists(interactive_sudo=True)
+def cmd_pick(*, mode_arg: str | None, do_reboot: bool) -> None:
+    print(f"Running kernel: {get_running_kernel()}")
+    print()
+
+    raw_entries, err = get_sd_entries(interactive_sudo=True)
+    if err:
+        sys.exit(f"Could not list systemd-boot entries: {err}")
+    entries = get_kernel_entries(raw_entries)
+
     if not entries:
+        print("No kernel entries found in systemd-boot (/boot/efi/loader/entries/).")
+        return
+
+    print("Bootable kernels in systemd-boot:")
+    print_kernel_entries(entries)
+    print()
+
+    if len(entries) == 1:
         print(
-            "No systemd-boot entries available to select.\n"
-            "Use 'kswitch efi <name|id>' to boot once into another UEFI loader."
+            "Only 1 kernel entry is currently registered in systemd-boot.\n"
+            "Other kernels installed on disk need .conf files in "
+            "/boot/efi/loader/entries/ before they can be switched here."
         )
         return
 
-    mode = "one-shot" if oneshot else "default"
     try:
-        raw = input(f"Select entry number to set as {mode} (or Enter to cancel): ").strip()
+        raw = input("Kernel number (or Enter to cancel): ").strip()
     except (EOFError, KeyboardInterrupt):
         print()
         return
@@ -302,7 +310,31 @@ def cmd_pick(*, oneshot: bool, do_reboot: bool) -> None:
     idx = int(raw)
     if idx < 1 or idx > len(entries):
         sys.exit("Selection out of range.")
-    set_sd_entry(entries[idx - 1], oneshot=oneshot, do_reboot=do_reboot)
+    chosen = entries[idx - 1]
+
+    if mode_arg == "oneshot":
+        oneshot = True
+    elif mode_arg == "default":
+        oneshot = False
+    else:
+        try:
+            mode_raw = input(
+                "Mode: [1] Next boot only (returns to default after)  "
+                "[2] Persistent default  (Enter to cancel): "
+            ).strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return
+        if not mode_raw:
+            return
+        if mode_raw == "1":
+            oneshot = True
+        elif mode_raw == "2":
+            oneshot = False
+        else:
+            sys.exit("Invalid mode selection.")
+
+    set_sd_entry(chosen, oneshot=oneshot, do_reboot=do_reboot)
 
 
 def cmd_efi(query: str, *, do_reboot: bool) -> None:
@@ -346,16 +378,16 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="kswitch",
         description=(
-            "Safely switch systemd-boot kernel entries (set-default / set-oneshot) "
-            "or jump once into another UEFI bootloader (e.g. Limine, Windows)."
+            "Switch bootable kernels in systemd-boot — either for the next boot "
+            "only (one-time) or as the persistent default."
         ),
     )
     p.add_argument(
         "target",
         nargs="?",
         help=(
-            "Command ('list', 'pick', 'efi') or substring matching a systemd-boot "
-            "entry (e.g. 'eac', 'bore', 'cachyos'). Omit for interactive picker."
+            "Kernel name substring (e.g. 'eac', 'bore', 'cachyos'), or command "
+            "('list', 'pick', 'efi'). Omit for interactive picker."
         ),
     )
     p.add_argument(
@@ -363,13 +395,21 @@ def build_parser() -> argparse.ArgumentParser:
         nargs="?",
         help="Target name or hex ID for 'efi' (e.g. 'kswitch efi limine').",
     )
-    p.add_argument(
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument(
         "-n",
         "--next",
         "--oneshot",
         dest="oneshot",
         action="store_true",
-        help="Set for the next boot only (bootctl set-oneshot) instead of persistent default.",
+        help="Boot selected kernel once (next boot only; returns to default after).",
+    )
+    mode.add_argument(
+        "-d",
+        "--default",
+        dest="default",
+        action="store_true",
+        help="Set selected kernel as persistent default.",
     )
     p.add_argument(
         "-r",
@@ -378,9 +418,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="Reboot immediately after switching.",
     )
     p.add_argument(
+        "-a",
+        "--all",
+        action="store_true",
+        help="For 'list': also show auto-* systemd-boot items and UEFI boot loaders.",
+    )
+    p.add_argument(
         "--no-sudo",
         action="store_true",
-        help="For 'list': do not prompt for sudo (shows kernels/signatures and UEFI entries).",
+        help="For 'list': do not prompt for sudo.",
     )
     return p
 
@@ -389,11 +435,13 @@ def main() -> None:
     parser = build_parser()
     args = parser.parse_args()
 
+    mode_arg = "oneshot" if args.oneshot else ("default" if args.default else None)
     target = args.target
+
     if target is None or target == "pick":
-        cmd_pick(oneshot=args.oneshot, do_reboot=args.reboot)
+        cmd_pick(mode_arg=mode_arg, do_reboot=args.reboot)
     elif target in ("list", "ls", "status"):
-        print_status_and_lists(interactive_sudo=not args.no_sudo)
+        print_list(interactive_sudo=not args.no_sudo, show_all=args.all)
     elif target in ("efi", "loader"):
         if not args.arg:
             parser.error("'efi' requires a bootloader name or hex ID (e.g. 'kswitch efi limine').")
